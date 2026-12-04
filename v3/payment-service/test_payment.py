@@ -1,4 +1,4 @@
-# unit тесты для rental-service
+# unit тесты для payment-service
 
 import pytest
 from unittest.mock import MagicMock
