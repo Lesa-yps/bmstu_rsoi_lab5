@@ -2,8 +2,10 @@ import os
 from typing import Any
 
 import psycopg2
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from psycopg2.extras import RealDictCursor
+from fastapi.responses import JSONResponse
+from jwt_auth import validate_token
 
 DB_HOST = os.getenv("DB_HOST", "postgres")
 DB_PORT = os.getenv("DB_PORT", "5432")
@@ -12,6 +14,27 @@ DB_USER = os.getenv("DB_USER", "program")
 DB_PASSWORD = os.getenv("DB_PASSWORD", "test")
 
 app = FastAPI(title="Car Service")
+
+
+# Middleware для проверки JWT токена
+@app.middleware("http")
+async def jwt_middleware(request: Request, call_next):
+    path = request.url.path
+    if path.startswith("/api/"):
+        auth_header = request.headers.get("Authorization", "")
+        if not auth_header.startswith("Bearer "):
+            return JSONResponse(status_code=401, content={"message": "Unauthorized"})
+        try:
+            payload = validate_token(auth_header[len("Bearer "):])
+        except HTTPException:
+            return JSONResponse(status_code=401, content={"message": "Unauthorized"})
+        request.state.auth_header = auth_header
+        request.state.username = (
+            payload.get("preferred_username")
+            or payload.get("email")
+            or payload.get("sub")
+        )
+    return await call_next(request)
 
 
 # получение соединения с базой данных

@@ -35,6 +35,10 @@ services:
       DB_NAME: cars
       DB_USER: program
       DB_PASSWORD: test
+      KEYCLOAK_ISSUER: http://localhost:8082/realms/rsoi-lab5
+      KEYCLOAK_JWKS_URL: http://host.docker.internal:8082/realms/rsoi-lab5/protocol/openid-connect/certs
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     ports:
       - "8070:8070"
 
@@ -53,6 +57,10 @@ services:
       DB_NAME: rentals
       DB_USER: program
       DB_PASSWORD: test
+      KEYCLOAK_ISSUER: http://localhost:8082/realms/rsoi-lab5
+      KEYCLOAK_JWKS_URL: http://host.docker.internal:8082/realms/rsoi-lab5/protocol/openid-connect/certs
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     ports:
       - "8060:8060"
 
@@ -88,6 +96,10 @@ services:
       PAYMENT_SERVICE_URL: http://payment-service:8050
       RENTAL_SERVICE_URL: http://rental-service:8060
       CAR_SERVICE_URL: http://car-service:8070
+      KEYCLOAK_ISSUER: http://localhost:8082/realms/rsoi-lab5
+      KEYCLOAK_JWKS_URL: http://host.docker.internal:8082/realms/rsoi-lab5/protocol/openid-connect/certs
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     ports:
       - "8080:8080"
 
@@ -108,6 +120,16 @@ services:
     environment:
       RENTAL_SERVICE_URL: http://rental-service:8060
       PAYMENT_SERVICE_URL: http://payment-service:8050
+
+  keycloak:
+    image: quay.io/keycloak/keycloak:latest
+    container_name: keycloak
+    command: start-dev
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: admin
+    ports:
+      - "8082:8080"
 
 volumes:
   db-data:

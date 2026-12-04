@@ -2,8 +2,10 @@ import os
 from typing import Any
 
 import psycopg2
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Request
 from psycopg2.extras import RealDictCursor
+from fastapi.responses import JSONResponse
+from jwt_auth import validate_token
 
 DB_HOST = os.getenv("DB_HOST", "postgres")
 DB_PORT = os.getenv("DB_PORT", "5432")
@@ -12,6 +14,27 @@ DB_USER = os.getenv("DB_USER", "program")
 DB_PASSWORD = os.getenv("DB_PASSWORD", "test")
 
 app = FastAPI(title="Rental Service")
+
+
+# Middleware для проверки JWT токена
+@app.middleware("http")
+async def jwt_middleware(request: Request, call_next):
+    path = request.url.path
+    if path.startswith("/api/"):
+        auth_header = request.headers.get("Authorization", "")
+        if not auth_header.startswith("Bearer "):
+            return JSONResponse(status_code=401, content={"message": "Unauthorized"})
+        try:
+            payload = validate_token(auth_header[len("Bearer "):])
+        except HTTPException:
+            return JSONResponse(status_code=401, content={"message": "Unauthorized"})
+        request.state.auth_header = auth_header
+        request.state.username = (
+            payload.get("preferred_username")
+            or payload.get("email")
+            or payload.get("sub")
+        )
+    return await call_next(request)
 
 
 # получение соединения с базой данных
@@ -73,8 +96,9 @@ def health() -> dict[str, str]:
 # получение информации о всех арендах пользователя
 @app.get("/api/v1/rental")
 def get_user_rentals(
-    x_user_name: str = Header(..., alias="X-User-Name")
+    request: Request,
 ) -> dict[str, Any]:
+    x_user_name = request.state.username
     with get_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -101,8 +125,9 @@ def get_user_rentals(
 @app.get("/api/v1/rental/{rental_uid}")
 def get_rental_by_uid(
     rental_uid: str,
-    x_user_name: str = Header(..., alias="X-User-Name")
+    request: Request
 ) -> dict[str, Any]:
+    x_user_name = request.state.username
     with get_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -132,8 +157,9 @@ def get_rental_by_uid(
 @app.post("/api/v1/rental")
 def create_rental(
     rental_data: dict[str, Any],
-    x_user_name: str = Header(..., alias="X-User-Name")
+    request: Request
 ) -> dict[str, Any]:
+    x_user_name = request.state.username
     with get_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -162,8 +188,9 @@ def create_rental(
 @app.post("/api/v1/rental/{rental_uid}/finish")
 def finish_rental(
     rental_uid: str,
-    x_user_name: str = Header(..., alias="X-User-Name")
+    request: Request
 ) -> dict[str, Any]:
+    x_user_name = request.state.username
     with get_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -187,9 +214,10 @@ def finish_rental(
 # отменить аренду автомобиля
 @app.delete("/api/v1/rental/{rental_uid}")
 def cancel_rental(
-    rental_uid: str,
-    x_user_name: str = Header(..., alias="X-User-Name")
+    request: Request,
+    rental_uid: str
 ) -> dict[str, Any]:
+    x_user_name = request.state.username
     with get_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -208,6 +236,31 @@ def cancel_rental(
         raise HTTPException(status_code=404, detail="Rental not found or not in progress")
 
     return dict(updated_rental)
+
+
+
+# отменить аренду автомобиля (системный вызов для RQ-воркера, без проверки пользователя)
+@app.delete("/internal/rental/{rental_uid}")
+def internal_cancel_rental(rental_uid: str) -> dict[str, Any]:
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE rental
+                SET status = 'CANCELED'
+                WHERE rental_uid = %s AND status = 'IN_PROGRESS'
+                RETURNING rental_uid AS "rentalUid", username, payment_uid AS "paymentUid", car_uid AS "carUid", date_from AS "dateFrom", date_to AS "dateTo", status;
+                """,
+                (rental_uid,),
+            )
+            updated_rental = cur.fetchone()
+            conn.commit()
+
+    if updated_rental is None:
+        raise HTTPException(status_code=404, detail="Rental not found or not in progress")
+
+    return dict(updated_rental)
+
 
 
 # запуск приложения

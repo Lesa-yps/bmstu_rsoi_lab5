@@ -7,11 +7,12 @@ from uuid import UUID, uuid4
 
 import requests
 from pydantic import BaseModel
-from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse
 from queue_retry import retry_cancel_rental, retry_cancel_payment
+from jwt_auth import validate_token
 
 app = FastAPI(
     title="Car Rental System",
@@ -129,7 +130,38 @@ def _record_failure(state: dict) -> None:
         state["failed_results_time"].clear()
 
 
-def call_service(method: str, url: str, service_name: str = "A dependent service", **kwargs: Any) -> requests.Response:
+EXCLUDED_PATHS = {"/api/v1/authorize", "/api/v1/callback"}
+
+# Middleware для проверки JWT токена
+@app.middleware("http")
+async def jwt_middleware(request: Request, call_next):
+    path = request.url.path
+    if path.startswith("/api/") and path not in EXCLUDED_PATHS:
+        auth_header = request.headers.get("Authorization", "")
+        if not auth_header.startswith("Bearer "):
+            return JSONResponse(status_code=401, content={"message": "Unauthorized"})
+        try:
+            payload = validate_token(auth_header[len("Bearer "):])
+        except HTTPException:
+            return JSONResponse(status_code=401, content={"message": "Unauthorized"})
+        request.state.auth_header = auth_header
+        request.state.username = (
+            payload.get("preferred_username")
+            or payload.get("email")
+            or payload.get("sub")
+        )
+    return await call_next(request)
+
+
+
+def call_service(method: str, url: str, service_name: str = "A dependent service", request_in: Request | None = None, **kwargs: Any) -> requests.Response:
+    
+    headers = kwargs.pop("headers", None) or {}
+    if request_in is not None and "/internal/" not in url:
+        auth = getattr(request_in.state, "auth_header", None)
+        if auth:
+            headers["Authorization"] = auth 
+    
     is_get = method.upper() == "GET"
 
     if is_get:
@@ -147,7 +179,7 @@ def call_service(method: str, url: str, service_name: str = "A dependent service
                 state["probe_in_progress"] = True
 
     try:
-        response = requests.request(method, url, timeout=5, **kwargs)
+        response = requests.request(method, url, timeout=5, headers=headers, **kwargs)
     except requests.RequestException as exc:
         if is_get:
             with _circuit_breaker_lock:
@@ -183,12 +215,12 @@ def call_service(method: str, url: str, service_name: str = "A dependent service
     return response
 
 
-def build_rental_response(rental: dict[str, Any]) -> dict[str, Any]:
+def build_rental_response(rental: dict[str, Any], request_in: Request | None = None) -> dict[str, Any]:
     car_uid = rental["carUid"]
     payment_uid = rental["paymentUid"]
 
     try:
-        car = call_service("GET", f"{CAR_SERVICE_URL}/internal/cars/{car_uid}", service_name="Car Service").json()
+        car = call_service("GET", f"{CAR_SERVICE_URL}/internal/cars/{car_uid}", service_name="Car Service", request_in=request_in).json()
         car_block = {
             "carUid": str(car_uid),
             "brand": car["brand"],
@@ -200,7 +232,7 @@ def build_rental_response(rental: dict[str, Any]) -> dict[str, Any]:
         car_block = {} #{"carUid": str(car_uid)} 
 
     try:
-        payment = call_service("GET", f"{PAYMENT_SERVICE_URL}/internal/payments/{payment_uid}", service_name="Payment Service").json()
+        payment = call_service("GET", f"{PAYMENT_SERVICE_URL}/internal/payments/{payment_uid}", service_name="Payment Service", request_in=request_in).json()
         payment_block = {
             "paymentUid": str(payment_uid),
             "status": payment["status"],
@@ -234,6 +266,7 @@ def health() -> dict[str, str]:
     tags=["Gateway API"],
 )
 def get_cars(
+    request: Request,
     page: int = Query(0, ge=0), # номер страницы (для пагинации)
     size: int = Query(10, ge=1, le=100), # количество элементов на странице (для пагинации)
     showAll: bool = Query(False), # если передан флаг showAll=true, то выводить автомобили в резерве
@@ -242,6 +275,7 @@ def get_cars(
         "GET",
         f"{CAR_SERVICE_URL}/api/v1/cars",
         service_name="Car Service",
+        request_in=request,
         params={"page": max(page - 1, 0), "size": size, "showAll": showAll},
     ).json()
     response["page"] = page
@@ -256,16 +290,14 @@ def get_cars(
     summary="Получить информацию о всех арендах пользователя",
     tags=["Gateway API"],
 )
-def get_user_rentals(
-    x_user_name: str = Header(..., alias="X-User-Name"),
-) -> list[dict[str, Any]]:
+def get_user_rentals(request: Request) -> list[dict[str, Any]]:
     response = call_service(
         "GET",
         f"{RENTAL_SERVICE_URL}/api/v1/rental",
         service_name="Rental Service",
-        headers={"X-User-Name": x_user_name},
+        request_in=request,
     ).json()
-    return [build_rental_response(rental) for rental in response["items"]]
+    return [build_rental_response(rental, request) for rental in response["items"]]
 
 
 # забронировать автомобиль
@@ -278,7 +310,7 @@ def get_user_rentals(
 )
 def create_rental(
     rental_data: CreateRentalRequest,
-    x_user_name: str = Header(..., alias="X-User-Name"),
+    request: Request,
 ) -> dict[str, Any] | JSONResponse:
     # проверка дат аренды
     if rental_data.dateTo <= rental_data.dateFrom:
@@ -293,7 +325,7 @@ def create_rental(
     # проверка существования и доступности машины
     car_uid = str(rental_data.carUid)
     try:
-        car = call_service("GET", f"{CAR_SERVICE_URL}/internal/cars/{car_uid}", service_name="Car Service").json()
+        car = call_service("GET", f"{CAR_SERVICE_URL}/internal/cars/{car_uid}", service_name="Car Service", request_in=request).json()
         # проверка на доступность машины для аренды
         if not car["available"]:
             return JSONResponse(
@@ -316,7 +348,7 @@ def create_rental(
 
     # попытка зарезервировать автомобиль
     try:
-        call_service("POST", f"{CAR_SERVICE_URL}/internal/cars/{car_uid}/reserve", service_name="Car Service")
+        call_service("POST", f"{CAR_SERVICE_URL}/internal/cars/{car_uid}/reserve", service_name="Car Service", request_in=request)
     except HTTPException as exc:
         if exc.status_code in (404, 409):
             return JSONResponse(
@@ -339,7 +371,7 @@ def create_rental(
             "POST",
             f"{RENTAL_SERVICE_URL}/api/v1/rental",
             service_name="Rental Service",
-            headers={"X-User-Name": x_user_name},
+            request_in=request,
             json={
                 "rentalUid": str(rental_uid),
                 "paymentUid": str(payment_uid),
@@ -352,7 +384,7 @@ def create_rental(
         rental = rental_response.json()
     except HTTPException:
         # откат предыдущих операций
-        call_service("POST", f"{CAR_SERVICE_URL}/internal/cars/{car_uid}/release", service_name="Car Service")
+        call_service("POST", f"{CAR_SERVICE_URL}/internal/cars/{car_uid}/release", service_name="Car Service", request_in=request)
         raise
 
     # попытка записи в сервис оплаты
@@ -361,17 +393,18 @@ def create_rental(
             "POST",
             f"{PAYMENT_SERVICE_URL}/internal/payments",
             service_name="Payment Service",
+            request_in=request,
             params={"payment_uid": str(payment_uid), "price": price},
         )
         payment = payment_response.json()
     except HTTPException:
         # откат предыдущих операций
-        call_service("POST", f"{CAR_SERVICE_URL}/internal/cars/{car_uid}/release", service_name="Car Service")
+        call_service("POST", f"{CAR_SERVICE_URL}/internal/cars/{car_uid}/release", service_name="Car Service", request_in=request)
         call_service(
             "DELETE",
             f"{RENTAL_SERVICE_URL}/api/v1/rental/{rental_uid}",
             service_name="Rental Service",
-            headers={"X-User-Name": x_user_name},
+            request_in=request,
         )
         raise
 
@@ -396,15 +429,15 @@ def create_rental(
 )
 def get_rental_by_uid(
     rentalUid: UUID,
-    x_user_name: str = Header(..., alias="X-User-Name"),
+    request: Request,
 ) -> dict[str, Any]:
     rental_response = call_service(
         "GET",
         f"{RENTAL_SERVICE_URL}/api/v1/rental/{rentalUid}",
         service_name="Rental Service",
-        headers={"X-User-Name": x_user_name},
+        request_in=request,
     )
-    return build_rental_response(rental_response.json())
+    return build_rental_response(rental_response.json(), request)
 
 
 # отмена аренды автомобиля по rentalUid
@@ -420,19 +453,19 @@ def get_rental_by_uid(
     tags=["Gateway API"],
 )
 def cancel_rental(
+    request: Request,
     rentalUid: UUID,
-    x_user_name: str = Header(..., alias="X-User-Name"),
 ) -> Response:
     # поиск информации об аренде
     rental = call_service(
         "GET",
         f"{RENTAL_SERVICE_URL}/api/v1/rental/{rentalUid}",
         service_name="Rental Service",
-        headers={"X-User-Name": x_user_name},
+        request_in=request,
     ).json()
 
     # снятие занятости с авто
-    call_service("POST", f"{CAR_SERVICE_URL}/internal/cars/{rental['carUid']}/release", service_name="Car Service")
+    call_service("POST", f"{CAR_SERVICE_URL}/internal/cars/{rental['carUid']}/release", service_name="Car Service", request_in=request)
 
     # отмена аренды и оплаты ретраится в очереди (успех отдаётся сразу)
     try:
@@ -440,16 +473,17 @@ def cancel_rental(
             "DELETE",
             f"{RENTAL_SERVICE_URL}/api/v1/rental/{rentalUid}",
             service_name="Rental Service",
-            headers={"X-User-Name": x_user_name},
+            request_in=request,
         )
     except HTTPException:
-        retry_cancel_rental(rentalUid, x_user_name)
+        retry_cancel_rental(rentalUid)
 
     try:
         call_service(
             "POST",
             f"{PAYMENT_SERVICE_URL}/internal/payments/cancel",
             service_name="Payment Service",
+            request_in=request,
             params={"payment_uid": rental["paymentUid"]},
         )
     except HTTPException:
@@ -472,25 +506,25 @@ def cancel_rental(
 )
 def finish_rental(
     rentalUid: UUID,
-    x_user_name: str = Header(..., alias="X-User-Name"),
+    request: Request,
 ) -> Response:
     rental = call_service(
         "GET",
         f"{RENTAL_SERVICE_URL}/api/v1/rental/{rentalUid}",
         service_name="Rental Service",
-        headers={"X-User-Name": x_user_name},
+        request_in=request,
     ).json()
-    call_service("POST", f"{CAR_SERVICE_URL}/internal/cars/{rental['carUid']}/release", service_name="Car Service")
+    call_service("POST", f"{CAR_SERVICE_URL}/internal/cars/{rental['carUid']}/release", service_name="Car Service", request_in=request)
     try:
         call_service(
             "POST",
             f"{RENTAL_SERVICE_URL}/api/v1/rental/{rentalUid}/finish",
             service_name="Rental Service",
-            headers={"X-User-Name": x_user_name},
+            request_in=request,
         )
     except HTTPException:
         # откат предыдущих операций
-        call_service("POST", f"{CAR_SERVICE_URL}/internal/cars/{rental['carUid']}/reserve", service_name="Car Service")
+        call_service("POST", f"{CAR_SERVICE_URL}/internal/cars/{rental['carUid']}/reserve", service_name="Car Service", request_in=request)
         raise
     return Response(status_code=204)
 
