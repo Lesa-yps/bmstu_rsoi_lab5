@@ -85,7 +85,9 @@ jobs:
         run: |
           kubectl apply -n test -f k8s/keycloak.yaml
           kubectl wait -n test --for=condition=Ready pod -l app=keycloak --timeout=300s
-          curl --retry 30 --retry-delay 3 --retry-connrefused --fail --silent \
+          kubectl get pods -n test
+          kubectl logs -n test deploy/keycloak --tail 30
+          curl --retry 30 --retry-delay 3 --retry-all-errors --retry-connrefused --fail --silent \
             http://localhost:8082/realms/master/.well-known/openid-configuration > /dev/null
 
       - name: Verify infrastructure
