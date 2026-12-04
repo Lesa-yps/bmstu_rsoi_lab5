@@ -21,7 +21,7 @@ services:
       start_period: 30s
 
   car-service:
-    image: dockerlesa/car-service:lab4
+    image: dockerlesa/car-service:lab5
     build:
       context: ./v3/car-service
     container_name: car-service
@@ -39,7 +39,7 @@ services:
       - "8070:8070"
 
   rental-service:
-    image: dockerlesa/rental-service:lab4
+    image: dockerlesa/rental-service:lab5
     build:
       context: ./v3/rental-service
     container_name: rental-service
@@ -57,7 +57,7 @@ services:
       - "8060:8060"
 
   payment-service:
-    image: dockerlesa/payment-service:lab4
+    image: dockerlesa/payment-service:lab5
     build:
       context: ./v3/payment-service
     container_name: payment-service
@@ -75,7 +75,7 @@ services:
       - "8050:8050"
 
   gateway-service:
-    image: dockerlesa/gateway-service:lab4
+    image: dockerlesa/gateway-service:lab5
     build:
       context: ./v3/gateway-service
     container_name: gateway-service
@@ -98,7 +98,7 @@ services:
     restart: on-failure
 
   worker:
-    image: dockerlesa/gateway-service:lab4
+    image: dockerlesa/gateway-service:lab5
     build:
       context: ./v3/gateway-service
     container_name: worker
